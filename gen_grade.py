@@ -15,21 +15,21 @@ Uso:
     python gen_grade.py aula.mdx -o grade.py -f  # sobrescreve se existir
     python gen_grade.py aula.mdx --tarefas-only  # imprime apenas o bloco TAREFAS
     python gen_grade.py aula.mdx --default-points 10 --no-compile-check
-    python scripts/gen_grade.py lab-docs/LAB03.mdx -o autograde/grade.py
+    python scripts/shared/gen_grade.py lab-docs/LAB03.mdx -o autograde/grade.py
 
     # modo verificacao (CI): compara um grade.py existente com o MDX
     python gen_grade.py aula.mdx --check autograde/grade.py
     python gen_grade.py aula.mdx --check autograde/grade.py --strict
-    python scripts/gen_grade.py lab-docs/LAB03.mdx --check autograde/grade.py
+    python scripts/shared/gen_grade.py lab-docs/LAB03.mdx --check autograde/grade.py
 
     # modo correcao em lote: org + lab (+ grupos) definem tudo
     #   MDX:      labs/LAB03.mdx            (--labs-dir)
     #   rubrica:  autograde/lab03-grade.py  (--autograde-dir; gerada do MDX se nao existir)
     #   repos:    lab03-grupo-*             (--grupos a b  -> lab03-grupo-a, lab03-grupo-b)
-    python scripts/gen_grade.py --corrigir MINHA-ORG --lab 3
-    python scripts/gen_grade.py --corrigir MINHA-ORG --lab 3 --grupos a b --publicar nenhum
-    python scripts/gen_grade.py --corrigir MINHA-ORG --lab 3 --publicar commit
-    python scripts/gen_grade.py --lab 3 --check          # confere autograde/lab03-grade.py
+    python scripts/shared/gen_grade.py --corrigir MINHA-ORG --lab 3
+    python scripts/shared/gen_grade.py --corrigir MINHA-ORG --lab 3 --grupos a b --publicar nenhum
+    python scripts/shared/gen_grade.py --corrigir MINHA-ORG --lab 3 --publicar commit
+    python scripts/shared/gen_grade.py --lab 3 --check          # confere autograde/lab03-grade.py
     # autenticacao: GITHUB_TOKEN / GH_TOKEN, ou `gh auth token` se o gh CLI estiver logado
 
 Observacoes:
@@ -51,6 +51,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -276,7 +277,9 @@ Variaveis de ambiente:
     REPO_DIR  -> caminho do repo do grupo ja clonado (default ".")
     STUDENT   -> identificacao (ex.: "ORG/lab00-grupo-a"); so o final aparece.
 """
-import os, re, subprocess, tempfile, shutil, pathlib
+import os, re, subprocess, tempfile, shutil, pathlib, sys, time
+
+MOTOR_VERSAO = 2  # >= 2: reporta o progresso de cada tarefa/check no stderr
 
 REPO = os.environ.get("REPO_DIR", ".")
 STUDENT = os.environ.get("STUDENT", "grupo")
@@ -348,32 +351,48 @@ def roda_check(chk, base):
     return False
 
 
+def log(msg=""):
+    """Progresso no stderr (o stdout fica so com o boletim)."""
+    print(msg, file=sys.stderr, flush=True)
+
+
 def main():
     linhas, total, total_max = [], 0.0, 0
     for tar in TAREFAS:
         total_max += tar["pontos"]
+        log(f"{tar['token']} — {tar['nome']}")
         sha, subj = commit_da_tarefa(tar["token"])
         if not sha:
+            log(f"    sem commit iniciando com '{tar['token']}' -> 0 / {tar['pontos']}")
             linhas.append(f"| {tar['token']} — {tar['nome']} | :x: sem commit | 0 / {tar['pontos']} |")
             continue
+        log(f"    commit {sha[:7]} \\"{subj[:60]}\\"")
         if not tar["checks"]:
+            log(f"    sem checks definidos -> 0 / {tar['pontos']}")
             linhas.append(f"| {tar['token']} — {tar['nome']} | :warning: sem checks definidos | 0 / {tar['pontos']} |")
             continue
         tmp = tempfile.mkdtemp(prefix="wt-")
         add = git(["worktree", "add", "--detach", tmp, sha])
         if add.returncode != 0:
+            log(f"    erro no checkout: {add.stderr.strip()[:120]} -> 0 / {tar['pontos']}")
             shutil.rmtree(tmp, ignore_errors=True)
             linhas.append(f"| {tar['token']} — {tar['nome']} | :x: erro no checkout | 0 / {tar['pontos']} |")
             continue
         try:
             n = len(tar["checks"]); passou = 0; detalhes = []
             for chk in tar["checks"]:
+                if chk["tipo"] == "compila":
+                    log("    ... compilando (pio run)")
+                t0 = time.monotonic()
                 ok = roda_check(chk, tmp)
+                dt = time.monotonic() - t0
                 passou += 1 if ok else 0
                 detalhes.append(("[x] " if ok else "[ ] ") + chk["desc"])
+                log(f"    {'[x]' if ok else '[ ]'} {chk['desc']}" + (f"  ({dt:.0f}s)" if dt >= 1 else ""))
             pts = round(tar["pontos"] * passou / n, 2)
             total += pts
             estado = "OK" if passou == n else ("PARCIAL" if passou else "FALHOU")
+            log(f"    -> {estado}  {pts} / {tar['pontos']}")
             linhas.append(f"| {tar['token']} — {tar['nome']} | **{estado}** `{sha[:7]}` \\"{subj[:32].replace('|', '/')}\\" | {pts} / {tar['pontos']} |")
             linhas.append(f"| | {' · '.join(detalhes)} | |")
         finally:
@@ -423,6 +442,29 @@ def load_tarefas_from_py(path):
                 except Exception as e:  # noqa: BLE001
                     raise ValueError(f"nao consegui ler TAREFAS de {path}: {e}")
     raise ValueError(f"TAREFAS nao encontrado em {path}")
+
+
+def motor_antigo(path):
+    return "MOTOR_VERSAO" not in Path(path).read_text(encoding="utf-8")
+
+
+def atualizar_motor(path):
+    """Reescreve o grade.py com o motor atual, preservando o bloco TAREFAS (com seus checks).
+    Guarda o original em <arquivo>.bak."""
+    import ast
+    path = Path(path)
+    src = path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(path))
+    node = next((n for n in tree.body
+                 if isinstance(n, (ast.Assign, ast.AnnAssign))
+                 and any(isinstance(t, ast.Name) and t.id == "TAREFAS"
+                         for t in (n.targets if isinstance(n, ast.Assign) else [n.target]))), None)
+    if node is None:
+        raise ValueError(f"TAREFAS nao encontrado em {path}")
+    linhas = src.splitlines(keepends=True)
+    bloco = "".join(linhas[node.lineno - 1:node.end_lineno]).rstrip("\n")
+    path.with_name(path.name + ".bak").write_text(src, encoding="utf-8")
+    path.write_text(ENGINE_HEADER + bloco + ENGINE_BODY, encoding="utf-8")
 
 
 def check_divergences(mdx_tasks, py_tarefas):
@@ -727,18 +769,46 @@ def clonar(dono, nome, destino, env):
 _ENV_BLOQUEADO = re.compile(r"TOKEN|SECRET|PASSWORD|^GIT_CONFIG_|^ACTIONS_|^GITHUB_(OUTPUT|STEP_SUMMARY|ENV|PATH)$", re.I)
 
 
-def rodar_grade(grade_py, repo_dir, student, saida, timeout):
+def rodar_grade(grade_py, repo_dir, student, saida, timeout, mostrar=True):
+    """Roda o grade.py de um grupo. O stderr (progresso por tarefa/check) e repassado
+    ao terminal linha a linha, enquanto roda; o stdout (boletim) vai para stdout.txt."""
     saida.mkdir(parents=True, exist_ok=True)
     for f in ("GRADE.md", "nota.csv"):
         (saida / f).unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if not _ENV_BLOQUEADO.search(k)}
     env.update(REPO_DIR=str(repo_dir.resolve()), STUDENT=student,
-               PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-    r = _run([sys.executable, str(Path(grade_py).resolve())], cwd=saida, env=env, timeout=timeout)
+               PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONUNBUFFERED="1")
+    estourou = threading.Event()
+    ultimas = []
+    with open(saida / "stdout.txt", "w", encoding="utf-8") as out_f:
+        try:
+            p = subprocess.Popen([sys.executable, str(Path(grade_py).resolve())], cwd=saida, env=env,
+                                 stdout=out_f, stderr=subprocess.PIPE, text=True,
+                                 encoding="utf-8", errors="replace")
+        except OSError as e:
+            return None, None, f"nao consegui rodar o grade.py: {e}"
+
+        def _matar():
+            estourou.set()
+            p.kill()
+
+        timer = threading.Timer(timeout, _matar)
+        timer.start()
+        try:
+            for linha in p.stderr:
+                linha = linha.rstrip("\n")
+                ultimas = (ultimas + [linha])[-20:]
+                if mostrar:
+                    print(f"  {linha}", file=sys.stderr, flush=True)
+            p.wait()
+        finally:
+            timer.cancel()
     md_p, csv_p = saida / "GRADE.md", saida / "nota.csv"
-    if r.returncode != 0 or not md_p.exists() or not csv_p.exists():
-        erro = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or ["sem saida"]
-        return None, None, f"grade.py falhou (exit {r.returncode}): {erro[0]}"
+    if estourou.is_set():
+        return None, None, f"grade.py excedeu o tempo limite ({timeout}s)"
+    if p.returncode != 0 or not md_p.exists() or not csv_p.exists():
+        erro = [l for l in ultimas if l.strip()][-1:] or ["sem saida"]
+        return None, None, f"grade.py falhou (exit {p.returncode}): {erro[0]}"
     linha = next(csv.reader([csv_p.read_text(encoding="utf-8").strip()]))
     nota = {"nota": float(linha[1]), "total": float(linha[2]), "total_max": float(linha[3])}
     return md_p.read_text(encoding="utf-8"), nota, None
@@ -808,7 +878,7 @@ def gerar_mdx_geral(caminho, lab, dono, resumo_md, resultados, work):
         "draft: true",
         "---",
         "",
-        f":::info[Rascunho]\nGerado por gen_grade.py em {agora}. Com `draft: true`, esta pagina "
+        f":::info Rascunho\nGerado por gen_grade.py em {agora}. Com `draft: true`, esta pagina "
         "aparece em `npm start` mas nao entra no build de producao.\n:::",
         "",
         escapar_mdx(resumo_md).rstrip(),
@@ -856,6 +926,10 @@ def corrigir_lote(args, tasks):
             print("ERRO: grade.py divergente do MDX; corrija ou use --forcar.", file=sys.stderr)
             return 1
 
+    if motor_antigo(grade_py):
+        print(f"AVISO: {grade_py} usa um motor antigo, sem progresso por tarefa. "
+              "Rode com --atualizar-motor para trocar o motor (os checks sao mantidos).", file=sys.stderr)
+
     # rubrica com TODO: corrige para teste, mas nao publica notas para os alunos
     if MARCA_TODO in grade_py.read_text(encoding="utf-8"):
         if args.publicar != "nenhum" and not args.forcar:
@@ -902,20 +976,23 @@ def corrigir_lote(args, tasks):
         print(f"\n▸ {nome}", file=sys.stderr)
 
         clone = work / "repos" / nome
+        print("  clonando...", end=" ", file=sys.stderr, flush=True)
         c = clonar(args.corrigir, nome, clone, env_git)
+        print("ok" if c.returncode == 0 else "falhou", file=sys.stderr, flush=True)
         if c.returncode != 0:
             res["status"] = f"erro no clone: {c.stderr.strip()[:200]}"
             print(f"  ✗ {res['status']}", file=sys.stderr)
             continue
         head = _run(["git", "-C", str(clone), "rev-parse", "HEAD"]).stdout.strip() or "0000000"
 
-        md, nota, erro = rodar_grade(grade_py, clone, f"{args.corrigir}/{nome}", work / "boletins" / nome, args.timeout)
+        md, nota, erro = rodar_grade(grade_py, clone, f"{args.corrigir}/{nome}", work / "boletins" / nome,
+                                     args.timeout, mostrar=not args.quieto)
         if erro:
             res["status"] = erro
             print(f"  ✗ {erro}", file=sys.stderr)
             continue
         res.update(nota)
-        print(f"  nota {nota['nota']} / 10  ({nota['total']} de {nota['total_max']} pts)", file=sys.stderr)
+        print(f"  = nota {nota['nota']} / 10  ({nota['total']} de {nota['total_max']} pts)", file=sys.stderr)
 
         try:
             if args.publicar == "issue":
@@ -984,6 +1061,9 @@ def main(argv=None):
                     help="compara um grade.py com o MDX e reporta divergencias (nao gera nada); "
                          "sem valor usa <autograde-dir>/<lab>-grade.py")
     ap.add_argument("--strict", action="store_true", help="em --check, faz avisos tambem falharem (exit != 0)")
+    ap.add_argument("--atualizar-motor", action="store_true",
+                    help="troca o motor do grade.py do lab pelo atual, mantendo TAREFAS e os checks "
+                         "(backup em .bak); combinavel com --corrigir/--check")
 
     lote = ap.add_argument_group("correcao em lote (--corrigir)")
     lote.add_argument("--corrigir", metavar="DONO",
@@ -1002,6 +1082,8 @@ def main(argv=None):
     lote.add_argument("--mdx-geral", metavar="ARQ",
                       help="MDX de rascunho (Docusaurus) juntando RESUMO + boletins (default: <workdir>/<lab>-notas.mdx)")
     lote.add_argument("--timeout", type=int, default=900, help="tempo maximo do grade.py por repo, em s (default: 900)")
+    lote.add_argument("--quieto", action="store_true",
+                      help="nao mostra o progresso de cada tarefa/check, so a nota de cada grupo")
     lote.add_argument("--forcar", action="store_true", help="corrige mesmo se o grade.py divergir do MDX")
     args = ap.parse_args(argv)
     if args.check is not None and args.corrigir:
@@ -1038,6 +1120,18 @@ def main(argv=None):
             args.grade = str(grade_padrao)
     if args.lab:
         print(f"{args.lab}: {src}", file=sys.stderr)
+
+    if args.atualizar_motor:
+        alvo = Path(args.grade or args.check or grade_padrao or "")
+        if not alvo.is_file():
+            ap.error(f"--atualizar-motor: grade.py nao encontrado: {alvo}")
+        try:
+            atualizar_motor(alvo)
+        except (ValueError, SyntaxError) as e:
+            ap.error(f"--atualizar-motor: {e}")
+        print(f"motor atualizado: {alvo} (original em {alvo.name}.bak)", file=sys.stderr)
+        if not args.corrigir and args.check is None:
+            return 0
 
     text = src.read_text(encoding="utf-8")
     cps = find_commitpoints(text)
