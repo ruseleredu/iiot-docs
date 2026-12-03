@@ -1,0 +1,8 @@
+{
+  "label": "Notas",
+  "position": 20,
+  "link": {
+    "type": "generated-index",
+    "description": "Notas das aulas de Laboratório"
+  }
+}
